@@ -27,6 +27,19 @@
 
 Для управления бакетом, его политикой и файлами Terraform использует один статический ключ. Сервисный аккаунт получает `storage.editor` на каталог и `storage.configurer` только на бакет примера. В правиле `allow-terraform` поле `CanonicalUser` содержит идентификатор этого аккаунта. Правило разрешает `s3:*` в пределах прав IAM этого аккаунта только для бакета и двух объектов. При повторном `terraform plan` провайдер читает настройки бакета и метки объектов, а при удалении запрашивает список версий. Учетной записи, от имени которой вы запускаете Terraform, нужны права на [настройку публичного доступа](https://yandex.cloud/ru/docs/storage/operations/buckets/bucket-availability) и [назначение ролей на бакет](https://yandex.cloud/ru/docs/storage/operations/buckets/iam-access).
 
+> [!WARNING]
+> **Ошибка при первом чтении политики бакета**
+>
+> При первом чтении политики бакета провайдер может вернуть пустую строку, даже если политика уже применена. В этом случае команда `terraform apply` завершится с ошибкой `Provider produced inconsistent result after apply` для ресурса `yandex_storage_bucket_policy.cdn-access-policy`. В сообщении об ошибке для поля `.policy` указано `cty.StringVal("")`.
+>
+> 1. В консоли управления [просмотрите политику доступа](https://yandex.cloud/ru/docs/storage/operations/buckets/policy#view-policy) и сравните ее с правилами в файле `yc-cdn-secure-token.tf`. Проверьте, есть ли в бакете объекты.
+>
+> 1. Если в бакете есть объекты, а политика отсутствует или отличается от заданной, [закройте публичный доступ](https://yandex.cloud/ru/docs/storage/operations/buckets/bucket-availability) к объектам и их списку. Затем [восстановите правила](https://yandex.cloud/ru/docs/storage/operations/buckets/policy#apply-policy).
+>
+> 1. Выполните `terraform plan`. Если политика совпадает с заданной и Terraform предлагает заменить ее только из-за метки `tainted`, снимите метку командой `terraform untaint yandex_storage_bucket_policy.cdn-access-policy`. Снова выполните `terraform plan`.
+>
+> 1. Если остались ресурсы, которые нужно создать или изменить, повторите `terraform apply` и проверьте план перед подтверждением. Подтверждайте замену политики только для пустого бакета. При замене Terraform сначала удаляет политику, и файлы могут стать общедоступными.
+
 [Проверьте доступ](https://yandex.cloud/ru/docs/cdn/tutorials/protected-access-to-content/terraform#check) к одному и тому же файлу. Он должен открываться по действующей подписанной ссылке CDN. Прямые запросы без авторизации к сайту бакета и к S3 API должны возвращать `403 Forbidden`.
 
 ## Обновление и удаление
