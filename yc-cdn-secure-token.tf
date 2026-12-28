@@ -83,7 +83,7 @@ resource "yandex_resourcemanager_folder_iam_member" "storage-editor" {
 # Создание статического ключа доступа для СА
 
 resource "yandex_iam_service_account_static_access_key" "sa-static-key" {
-  service_account_id = "${yandex_iam_service_account.ig-sa.id}"
+  service_account_id = yandex_iam_service_account.ig-sa.id
 }
 
 # Создание сети
@@ -94,18 +94,18 @@ resource "yandex_vpc_network" "webserver-network" {
 
 # Создание подсети
 
-resource "yandex_vpc_subnet" "webserver-subnet" {
+resource "yandex_vpc_subnet" "webserver-subnet-e" {
   name           = local.subnet_name
   zone           = local.availability_zone
-  network_id     = "${yandex_vpc_network.webserver-network.id}"
+  network_id     = yandex_vpc_network.webserver-network.id
   v4_cidr_blocks = ["192.168.1.0/24"]
 }
 
 # Создание группы безопасности
 
 resource "yandex_vpc_security_group" "webserver-sg" {
-  name        = local.sg_name
-  network_id  = "${yandex_vpc_network.webserver-network.id}"
+  name       = local.sg_name
+  network_id = yandex_vpc_network.webserver-network.id
 
   ingress {
     protocol       = "TCP"
@@ -137,6 +137,19 @@ resource "yandex_vpc_security_group" "webserver-sg" {
   }
 }
 
+# Загрузочный диск ВМ
+
+resource "yandex_compute_disk" "boot-disk" {
+  type     = "network-ssd"
+  zone     = local.availability_zone
+  size     = 20
+  image_id = data.yandex_compute_image.lamp.id
+
+  lifecycle {
+    ignore_changes = [image_id]
+  }
+}
+
 # Создание ВМ
 
 resource "yandex_compute_instance" "mywebserver" {
@@ -150,13 +163,11 @@ resource "yandex_compute_instance" "mywebserver" {
   }
 
   boot_disk {
-    initialize_params {
-      image_id = data.yandex_compute_image.lamp.id
-    }
+    disk_id = yandex_compute_disk.boot-disk.id
   }
 
   network_interface {
-    subnet_id          = "${yandex_vpc_subnet.webserver-subnet.id}"
+    subnet_id          = yandex_vpc_subnet.webserver-subnet-e.id
     nat                = true
     security_group_ids = ["${yandex_vpc_security_group.webserver-sg.id}"]
   }
@@ -164,25 +175,22 @@ resource "yandex_compute_instance" "mywebserver" {
   metadata = {
     user-data = "#cloud-config\nusers:\n  - name: yc-user\n    groups: sudo\n    shell: /bin/bash\n    sudo: 'ALL=(ALL) NOPASSWD:ALL'\n    ssh_authorized_keys:\n      - ${file("${var.ssh_key_path}")}"
   }
-
-  lifecycle {
-    ignore_changes = [boot_disk[0].initialize_params[0].image_id]
-  }
 }
 
 # Создание публичной DNS-зоны
 
 resource "yandex_dns_zone" "my-domain-zone" {
-  name    = local.domain_zone_name
-  zone    = "${var.domain_name}."
-  public  = true
+  name   = local.domain_zone_name
+  zone   = "${var.domain_name}."
+  public = true
 }
 
 # Создание ресурсной A-записи для веб-сервера
 
-resource "yandex_dns_recordset" "rsA1" {
+# Сохраняем адрес из первой версии манифеста. В rsА1 используется кириллическая «А».
+resource "yandex_dns_recordset" "rsА1" {
   zone_id = yandex_dns_zone.my-domain-zone.id
-  name    = "${yandex_dns_zone.my-domain-zone.zone}"
+  name    = yandex_dns_zone.my-domain-zone.zone
   type    = "A"
   ttl     = 600
   data    = ["${yandex_compute_instance.mywebserver.network_interface.0.nat_ip_address}"]
@@ -195,8 +203,8 @@ resource "yandex_cm_certificate" "le-certificate" {
   domains = [var.domain_name, "${var.subdomain_name}.${var.domain_name}"]
 
   managed {
-  challenge_type = "DNS_CNAME"
-  challenge_count = 2
+    challenge_type  = "DNS_CNAME"
+    challenge_count = 2
   }
 }
 
@@ -222,11 +230,14 @@ data "yandex_cm_certificate" "example-com" {
 # Создание бакета
 
 resource "yandex_storage_bucket" "cdn-source" {
+  depends_on = [yandex_resourcemanager_folder_iam_member.storage-editor]
+
   access_key = yandex_iam_service_account_static_access_key.sa-static-key.access_key
   secret_key = yandex_iam_service_account_static_access_key.sa-static-key.secret_key
   bucket     = var.bucket_name
   max_size   = 1073741824
 
+  # Хостинг требует обоих разрешений. Файлы загружаются только после применения политики.
   anonymous_access_flags {
     read = true
     list = true
@@ -237,42 +248,29 @@ resource "yandex_storage_bucket" "cdn-source" {
   }
 }
 
-# Загрузка в бакет главной страницы веб-сайта
+# Сервисный аккаунт управляет политикой только этого бакета.
 
-resource "yandex_storage_object" "index-object" {
-  access_key = yandex_iam_service_account_static_access_key.sa-static-key.access_key
-  secret_key = yandex_iam_service_account_static_access_key.sa-static-key.secret_key
-  bucket     = "${yandex_storage_bucket.cdn-source.bucket}"
-  key        = var.index_file_path
-  source     = var.index_file_path
-}
-
-# Загрузка в бакет файла с тестовым контентом
-
-resource "yandex_storage_object" "content-object" {
-  access_key = yandex_iam_service_account_static_access_key.sa-static-key.access_key
-  secret_key = yandex_iam_service_account_static_access_key.sa-static-key.secret_key
-  bucket     = "${yandex_storage_bucket.cdn-source.bucket}"
-  key        = var.content_file_path
-  source     = var.content_file_path
+resource "yandex_storage_bucket_iam_binding" "policy-configurer" {
+  bucket  = yandex_storage_bucket.cdn-source.bucket
+  role    = "storage.configurer"
+  members = ["serviceAccount:${yandex_iam_service_account.ig-sa.id}"]
 }
 
 # Создание политики доступа для бакета
 
 resource "yandex_storage_bucket_policy" "cdn-access-policy" {
-  bucket = yandex_storage_bucket.cdn-source.bucket
+  depends_on = [yandex_storage_bucket_iam_binding.policy-configurer]
 
-  depends_on = [
-    yandex_storage_object.index-object,
-    yandex_storage_object.content-object,
-  ]
+  access_key = yandex_iam_service_account_static_access_key.sa-static-key.access_key
+  secret_key = yandex_iam_service_account_static_access_key.sa-static-key.secret_key
+  bucket     = yandex_storage_bucket.cdn-source.bucket
 
   policy = jsonencode({
     Version = "2012-10-17"
     Id      = "cdn-access-policy"
     Statement = [
       {
-        Sid       = "deny-all-except-cdn"
+        Sid       = "allow-cdn-shielding"
         Effect    = "Allow"
         Principal = "*"
         Action = [
@@ -293,6 +291,21 @@ resource "yandex_storage_bucket_policy" "cdn-access-policy" {
         }
       },
       {
+        Sid    = "allow-terraform"
+        Effect = "Allow"
+        Principal = {
+          CanonicalUser = yandex_iam_service_account.ig-sa.id
+        }
+        # Провайдер читает настройки бакета и метки объектов, а при удалении запрашивает версии.
+        # Ограничиваем правило одним аккаунтом, бакетом и двумя ключами объектов.
+        Action = "s3:*"
+        Resource = [
+          "arn:aws:s3:::${var.bucket_name}",
+          "arn:aws:s3:::${var.bucket_name}/${var.index_file_path}",
+          "arn:aws:s3:::${var.bucket_name}/${var.content_file_path}",
+        ]
+      },
+      {
         Sid       = "allow-console-access"
         Effect    = "Allow"
         Principal = "*"
@@ -311,9 +324,40 @@ resource "yandex_storage_bucket_policy" "cdn-access-policy" {
   })
 }
 
+# Загрузка в бакет главной страницы веб-сайта
+
+resource "yandex_storage_object" "index-object" {
+  depends_on = [yandex_storage_bucket_policy.cdn-access-policy]
+
+  access_key = yandex_iam_service_account_static_access_key.sa-static-key.access_key
+  secret_key = yandex_iam_service_account_static_access_key.sa-static-key.secret_key
+  bucket     = yandex_storage_bucket.cdn-source.bucket
+  acl        = "private"
+  key        = var.index_file_path
+  source     = var.index_file_path
+}
+
+# Загрузка в бакет файла с тестовым контентом
+
+resource "yandex_storage_object" "content-object" {
+  depends_on = [yandex_storage_bucket_policy.cdn-access-policy]
+
+  access_key = yandex_iam_service_account_static_access_key.sa-static-key.access_key
+  secret_key = yandex_iam_service_account_static_access_key.sa-static-key.secret_key
+  bucket     = yandex_storage_bucket.cdn-source.bucket
+  acl        = "private"
+  key        = var.content_file_path
+  source     = var.content_file_path
+}
+
 # Создание группы источников CDN
 
 resource "yandex_cdn_origin_group" "my-origin-group" {
+  depends_on = [
+    yandex_storage_object.index-object,
+    yandex_storage_object.content-object,
+  ]
+
   name = local.origin_gp_name
   origin {
     source = "${var.bucket_name}.website.yandexcloud.net"
@@ -323,17 +367,18 @@ resource "yandex_cdn_origin_group" "my-origin-group" {
 # Создание CDN-ресурса
 
 resource "yandex_cdn_resource" "my-resource" {
-  cname               = "${var.subdomain_name}.${var.domain_name}"
-  active              = true
-  origin_protocol     = "match"
-  origin_group_id     = "${yandex_cdn_origin_group.my-origin-group.id}"
+  cname           = "${var.subdomain_name}.${var.domain_name}"
+  active          = true
+  origin_protocol = "match"
+  origin_group_id = yandex_cdn_origin_group.my-origin-group.id
+  shielding       = "1"
   ssl_certificate {
-    type = "certificate_manager"
-    certificate_manager_id = "${data.yandex_cm_certificate.example-com.id}"
+    type                   = "certificate_manager"
+    certificate_manager_id = data.yandex_cm_certificate.example-com.id
   }
   options {
     custom_host_header    = "${var.bucket_name}.website.yandexcloud.net"
-    secure_key            = "${var.secure_key}"
+    secure_key            = var.secure_key
     enable_ip_url_signing = true
   }
 }
@@ -346,4 +391,22 @@ resource "yandex_dns_recordset" "cdn-cname" {
   type    = "CNAME"
   ttl     = 600
   data    = [yandex_cdn_resource.my-resource.provider_cname]
+}
+
+output "cdn_validation_notice" {
+  value = <<-EOT
+    Cloud CDN validates the resource configuration before applying it.
+    If terraform apply fails with FailedPrecondition and the message
+    "resource version has not passed config validation", do not retry yet.
+
+    1. Open the CDN resource in the management console. Wait for validation
+       to finish. Verify that Cloud CDN applied the configuration without
+       errors and that origin shielding is active.
+    2. Run terraform plan to see which changes are still needed.
+    3. If the CDN resource is configured correctly and Terraform plans to
+       replace it only because it is tainted, remove the taint from
+       Terraform state and review the plan again.
+         terraform untaint yandex_cdn_resource.my-resource
+         terraform plan
+  EOT
 }
